@@ -13,6 +13,7 @@
 #include <PiDxe.h>
 
 #include <Guid/GlobalVariable.h>
+#include <Guid/EventGroup.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
@@ -34,6 +35,43 @@
 //
 STATIC CONST CHAR16  mFirmwareMarker[] = L"unixnu:firmware";
 STATIC CONST CHAR16  mDescription[]    = L"UniXNU";
+
+STATIC EFI_DEVICE_PATH_PROTOCOL  *mApplicationPath;
+STATIC EFI_HANDLE                mDriverImage;
+STATIC EFI_EVENT                 mReadyToBootEvent;
+
+//
+// Launch UniXNU directly at ReadyToBoot as well, so a BDS that fails to
+// honor the registered boot option (or rebuilds its boot order from
+// enumeration) cannot strand the firmware on its front page. If the
+// application returns, BDS continues with the normal boot flow.
+//
+STATIC
+VOID
+EFIAPI
+UniXNUReadyToBoot (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  EFI_STATUS  Status;
+  EFI_HANDLE  Image;
+
+  if (mApplicationPath == NULL) {
+    return;
+  }
+
+  Image  = NULL;
+  Status = gBS->LoadImage (FALSE, mDriverImage, mApplicationPath, NULL, 0, &Image);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((DEBUG_ERROR, "UniXNUDxe: ReadyToBoot LoadImage failed: %r\n", Status));
+    return;
+  }
+
+  DEBUG ((DEBUG_INFO, "UniXNUDxe: ReadyToBoot launching UniXNU\n"));
+  Status = gBS->StartImage (Image, NULL, NULL);
+  DEBUG ((DEBUG_INFO, "UniXNUDxe: UniXNU returned: %r\n", Status));
+}
 
 STATIC
 BOOLEAN
@@ -162,8 +200,26 @@ UniXNUDxeEntry (
     return EFI_NOT_FOUND;
   }
 
+  //
+  // Keep the path and the driver image; the ReadyToBoot hook below launches
+  // the application directly, independent of BootOrder handling.
+  //
+  mDriverImage     = ImageHandle;
+  mApplicationPath = Path;
+
+  if (mReadyToBootEvent == NULL) {
+    Status = gBS->CreateEventEx (
+                    EVT_NOTIFY_SIGNAL,
+                    TPL_CALLBACK,
+                    UniXNUReadyToBoot,
+                    NULL,
+                    &gEfiEventReadyToBootGuid,
+                    &mReadyToBootEvent
+                    );
+    DEBUG ((DEBUG_INFO, "UniXNUDxe: ReadyToBoot event installed: %r\n", Status));
+  }
+
   Option = BuildLoadOption (Path, &OptionSize);
-  FreePool (Path);
   if (Option == NULL) {
     return EFI_OUT_OF_RESOURCES;
   }
